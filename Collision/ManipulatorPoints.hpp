@@ -72,9 +72,8 @@ public:
         const VirtualVector& velocity = model_ptr_->GetVelocity();
         const VirtualVector constrained_virtual_velocity = joint_to_virtual_(GetSafeJointSpaceVelocity(virtual_to_joint_(velocity)));
         if(!IsEqual(constrained_virtual_velocity, velocity)){
-            const VirtualVector normal = (velocity - constrained_virtual_velocity).normalized();
             model_ptr_->SetState(
-                position - (position - model_ptr_->GetOldPosition()).dot(normal) * normal,
+                position - model_ptr_->GetPeriod() * (velocity - constrained_virtual_velocity),
                 constrained_virtual_velocity,
                 (constrained_virtual_velocity - model_ptr_->GetOldVelocity())/model_ptr_->GetPeriod()
             );
