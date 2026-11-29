@@ -20,6 +20,7 @@
 #include "../Core/Models/DynamicsBase.hpp"
 #include "../Core/Utils/ClosestVector.hpp"
 #include "../Core/Utils/CaptureDistance.hpp"
+#include "CaptureConstraint.hpp"
 
 namespace gtfo{
 namespace constraints{
@@ -38,6 +39,37 @@ public:
     using VirtualVector = Eigen::Matrix<Scalar, VirtualDimension, 1>;
     using ConstraintMatrix = Eigen::Matrix<Scalar, NumSolverConstraints, VirtualDimension>;
     using ConstraintVector = Eigen::Matrix<Scalar, NumSolverConstraints, 1>;
+    using SolverDiagnostics = typename ClosestVector<VirtualDimension, NumSolverConstraints, Scalar>::Diagnostics;
+    struct SolveAttempt {
+        unsigned pass;
+        Scalar margin_rate;
+        bool restarted;
+        bool input_box_repaired = false;
+        VirtualVector evaluated_jerk = VirtualVector::Zero();
+        SolverDiagnostics qp;
+        std::array<bool, MaxConstraints> active{}, acceleration_cut{}, capture_cut{}, endpoint_checked{};
+        std::array<Scalar, MaxConstraints> endpoint_acceleration{}, endpoint_margin{};
+    };
+    static constexpr unsigned MaxDiagnosticAttempts = 2 * (MaxConstraints + 13);
+    void EnableDiagnostics(bool enable) { diagnostics_enabled_ = enable; diagnostic_count_ = 0; }
+    unsigned GetDiagnosticCount() const { return diagnostic_count_; }
+    const SolveAttempt& GetDiagnosticAttempt(unsigned index) const {
+        assert(index < diagnostic_count_);
+        return diagnostic_attempts_[index];
+    }
+    const char* GetDiagnosticFailureReason() const { return diagnostic_failure_reason_; }
+    // Optional acceleration barrier, independent of capture activation:
+    // -k*(a_bar+a) <= gamma'u+beta <= k*(a_bar-a).
+    // Zero disables it for backward compatibility. Keep k*dt <= 1 so the
+    // frozen-geometry Euler prediction also stays within the original limits.
+    void SetAccelerationMarginRate(Scalar rate){
+        if(!std::isfinite(rate) || rate < 0)
+            throw std::invalid_argument("Invalid acceleration margin rate");
+        acceleration_margin_rate_ = rate;
+    }
+    Scalar GetEffectiveAccelerationMarginRate() const {
+        return std::min(acceleration_margin_rate_, Scalar(1)/dt_);
+    }
 
     enum class UpdateStatus { NotRun, Success, NoModel, SolverFailure };
 
@@ -53,21 +85,7 @@ public:
         return solver_.SetSolverTolerances(absolute, relative, max_iterations);
     }
 
-    struct Constraint{
-        Scalar clearance_;
-        Scalar velocity_;
-        Scalar acceleration_;
-        VirtualVector gamma_;
-        Scalar beta_;
-
-        Constraint()
-            :   clearance_(0),
-                velocity_(0),
-                acceleration_(0),
-                gamma_(VirtualVector::Zero()),
-                beta_(0)
-        {}
-    };
+    using Constraint = CaptureConstraint<VirtualDimension, Scalar>;
 
     struct ConstraintStatus{
         Scalar capture_distance_;
@@ -180,6 +198,20 @@ public:
             assert(max_jerk(i) >= 0);
             solver_.SetDimensionBounds(i, -max_jerk(i), max_jerk(i));
         }
+        virtual_jerk_limits_ = max_jerk;
+    }
+
+    // Componentwise reference acceleration bounds, independent of geometry.
+    // The default is unbounded for existing library users. During each update,
+    // -a_bar <= old_acceleration + dt*u <= a_bar is imposed inside the QP.
+    void SetVirtualAccelerationLimits(const VirtualVector& max_acceleration){
+        if(!max_acceleration.allFinite() || (max_acceleration.array() <= 0).any())
+            throw std::invalid_argument("Invalid virtual acceleration limits");
+        virtual_acceleration_limits_ = max_acceleration;
+    }
+
+    const VirtualVector& GetVirtualAccelerationLimits() const {
+        return virtual_acceleration_limits_;
     }
 
     // Call after the admittance model has generated the current nominal candidate at current_time.
@@ -194,7 +226,10 @@ public:
     // handle failure before the next control step; retrying this update uses the same
     // current_time and previous accepted state.
     bool TryUpdateVirtualState(const Scalar& current_time){
+        diagnostic_count_ = 0;
+        diagnostic_failure_reason_ = "none";
         if(!model_ptr_){
+            diagnostic_failure_reason_ = "no_model";
             update_status_ = UpdateStatus::NoModel;
             return false;
         }
@@ -203,6 +238,34 @@ public:
         const VirtualVector nominal_position = model_ptr_->GetPosition();
         const VirtualVector nominal_velocity = model_ptr_->GetVelocity();
         const VirtualVector nominal_acceleration = model_ptr_->GetAcceleration();
+
+        // Constant joint jerk makes joint acceleration affine throughout the
+        // interval. Bounding both the accepted initial state and the endpoint
+        // therefore bounds the complete interval, not only its last sample.
+        VirtualVector input_lower, input_upper;
+        for(unsigned j = 0; j < VirtualDimension; ++j){
+            Scalar lower = -virtual_jerk_limits_[j];
+            Scalar upper = virtual_jerk_limits_[j];
+            if(virtual_acceleration_limits_[j] < OSQP_INFTY){
+                if(!std::isfinite(old_acceleration_[j]) ||
+                   std::abs(old_acceleration_[j]) > virtual_acceleration_limits_[j] + Scalar(1e-8)){
+                    update_status_ = UpdateStatus::SolverFailure;
+                    diagnostic_failure_reason_ = "initial_joint_acceleration_limit";
+                    return false;
+                }
+                lower = std::max(lower, (-virtual_acceleration_limits_[j]-old_acceleration_[j])/dt_);
+                upper = std::min(upper, ( virtual_acceleration_limits_[j]-old_acceleration_[j])/dt_);
+            }
+            if(lower > upper){
+                update_status_ = UpdateStatus::SolverFailure;
+                diagnostic_failure_reason_ = "joint_acceleration_jerk_conflict";
+                return false;
+            }
+            // These bounds persist across every geometric correction/retry.
+            solver_.SetDimensionBounds(j, lower, upper);
+            input_lower[j] = lower;
+            input_upper[j] = upper;
+        }
 
         // A projection for one boundary can endanger another boundary that
         // was safe under the nominal command. Grow the active set from the
@@ -273,7 +336,8 @@ public:
                     || status.capture_margin_ <= constraints_[i].activation_tolerance_
                     || status.predicted_capture_margin_ <= constraints_[i].activation_tolerance_;
 
-                if(!status.active_){
+                const Scalar acceleration_rate = GetEffectiveAccelerationMarginRate();
+                if(!status.active_ && acceleration_rate == Scalar(0)){
                     continue;
                 }
 
@@ -289,24 +353,38 @@ public:
                     lower_bound(row + 4) = -capture_offset[i];
                 }
 
-                // These three inequalities all bound the same normal jerk
+                // Capture, derivative limits and the optional acceleration
+                // barrier all bound the same normal jerk
                 // j_i = gamma_i * u + beta_i. Intersect their scalar intervals
                 // before handing them to OSQP. Separate antiparallel rows become
                 // numerically troublesome when capture requires exactly -j_bar.
-                Scalar jerk_lower = std::max(-constraints_[i].max_jerk_,
-                    (-constraints_[i].max_acceleration_ - old_constraint.acceleration_) / dt_);
-                Scalar jerk_upper = std::min(constraints_[i].max_jerk_,
-                    (constraints_[i].max_acceleration_ - old_constraint.acceleration_) / dt_);
+                Scalar jerk_lower = -OSQP_INFTY;
+                Scalar jerk_upper = OSQP_INFTY;
+                if(status.active_){
+                    jerk_lower = std::max(-constraints_[i].max_jerk_,
+                        (-constraints_[i].max_acceleration_ - old_constraint.acceleration_) / dt_);
+                    jerk_upper = std::min(constraints_[i].max_jerk_,
+                        (constraints_[i].max_acceleration_ - old_constraint.acceleration_) / dt_);
+                }
+                if(acceleration_rate > Scalar(0)){
+                    // Always evaluated, including well inside the geometric
+                    // capture set. Do not relax this barrier when margin_rate
+                    // is increased on a capture-constraint retry.
+                    jerk_lower = std::max(jerk_lower, -acceleration_rate *
+                        (constraints_[i].max_acceleration_ + old_constraint.acceleration_));
+                    jerk_upper = std::min(jerk_upper, acceleration_rate *
+                        (constraints_[i].max_acceleration_ - old_constraint.acceleration_));
+                }
                 const Scalar capture_rhs = -old_constraint.velocity_
                     - capture.Dv_ * old_constraint.acceleration_
                     + margin_rate * std::max(Scalar(0), status.capture_margin_);
-                if(capture.Da_ > Scalar(0)){
+                if(status.active_ && capture.Da_ > Scalar(0)){
                     // For both braking branches in ComputeCaptureDistance,
                     // -v - Dv*a = -j_bar*Da analytically. Use that identity
                     // instead of dividing two quantities that vanish near rest.
                     jerk_upper = std::min(jerk_upper, -constraints_[i].max_jerk_
                         + margin_rate * std::max(Scalar(0), status.capture_margin_) / capture.Da_);
-                } else {
+                } else if(status.active_) {
                     // No control authority in this row; retain a negative RHS
                     // as an infeasible zero row rather than silently dropping it.
                     upper_bound(row) = capture_rhs;
@@ -332,7 +410,7 @@ public:
 
                 // At D=max(0,chi)=0, dot(D)=max(0,dot(chi)). Both branches
                 // must obey dot(D)<=-v; the excursion branch is the row above.
-                if(capture.zero_excursion_transition_)
+                if(status.active_ && capture.zero_excursion_transition_)
                     upper_bound(row + 3) = -old_constraint.velocity_
                         + margin_rate * std::max(Scalar(0), status.capture_margin_);
 
@@ -382,6 +460,7 @@ public:
             // Equivalent unconstrained solution of the acceleration-tracking objective.
             VirtualVector candidate_jerk = solver_.SolveForVector(
                 (nominal_acceleration - old_acceleration_) / dt_);
+            recordSolve(pass, margin_rate, false, acceleration_cut, capture_cut);
             if(!solver_.LastSolveSucceeded() &&
                (solver_.GetSolveStatus() == OSQP_MAX_ITER_REACHED ||
                 solver_.GetSolveStatus() == OSQP_SOLVED_INACCURATE)){
@@ -392,6 +471,7 @@ public:
                 swap(solver_, restarted);
                 candidate_jerk = solver_.SolveForVector(
                     (nominal_acceleration - old_acceleration_) / dt_);
+                recordSolve(pass, margin_rate, true, acceleration_cut, capture_cut);
             }
             if(!solver_.LastSolveSucceeded()){
                 // A fixed exponential decay rate can make opposite faces
@@ -405,12 +485,40 @@ public:
                     continue;
                 }
                 update_status_ = UpdateStatus::SolverFailure;
+                diagnostic_failure_reason_ = "solver_rejected";
                 return false;
+            }
+
+            // OSQP may report solved with a small box residual. Correct the
+            // optimization input BEFORE integration, then run all nonlinear
+            // endpoint checks on that same input. Do not clip acceleration.
+            const VirtualVector bounded_jerk = candidate_jerk.cwiseMax(input_lower).cwiseMin(input_upper);
+            const Scalar input_correction = (bounded_jerk-candidate_jerk).cwiseAbs().maxCoeff();
+            if(input_correction > Scalar(1e-6)/dt_){
+                update_status_ = UpdateStatus::SolverFailure;
+                diagnostic_failure_reason_ = "joint_input_bound_residual";
+                return false;
+            }
+            candidate_jerk = bounded_jerk;
+            if(diagnostics_enabled_ && diagnostic_count_){
+                auto& attempt = diagnostic_attempts_[diagnostic_count_-1];
+                attempt.input_box_repaired = input_correction > Scalar(0);
+                attempt.evaluated_jerk = candidate_jerk;
             }
 
             // Constant-jerk propagation from governed state k-1 to governed state k.
             const VirtualVector governed_acceleration =
                 old_acceleration_ + candidate_jerk * dt_;
+
+            // Reject a numerically unacceptable endpoint; never clip it after
+            // solving, which would invalidate the integrated state/capture test.
+            if(!governed_acceleration.allFinite() ||
+               (governed_acceleration.cwiseAbs().array() >
+                virtual_acceleration_limits_.array() + Scalar(1e-8)).any()){
+                update_status_ = UpdateStatus::SolverFailure;
+                diagnostic_failure_reason_ = "joint_acceleration_limit";
+                return false;
+            }
 
             const VirtualVector governed_velocity =
                 old_velocity_
@@ -432,6 +540,12 @@ public:
                     governed_constraint.velocity_, governed_constraint.acceleration_,
                     constraints_[i].max_acceleration_, constraints_[i].max_jerk_);
                 const Scalar governed_margin = governed_constraint.clearance_ - governed_capture.distance_;
+                if(diagnostics_enabled_ && diagnostic_count_){
+                    auto& attempt = diagnostic_attempts_[diagnostic_count_ - 1];
+                    attempt.endpoint_checked[i] = true;
+                    attempt.endpoint_acceleration[i] = governed_constraint.acceleration_;
+                    attempt.endpoint_margin[i] = governed_margin;
+                }
                 const bool bad_acceleration = std::abs(governed_constraint.acceleration_) > constraints_[i].max_acceleration_ + Scalar(1e-8);
                 const bool bad_capture = governed_margin < Scalar(-1e-9);
                 // The old-state jerk row predicts acceleration only to first
@@ -496,6 +610,7 @@ public:
         // Nonlinear corrections may fail to converge within the fixed budget.
         // Retain the previously accepted state rather than commit that candidate.
         update_status_ = UpdateStatus::SolverFailure;
+        diagnostic_failure_reason_ = "retry_budget_exhausted";
         return false;
     }
 
@@ -513,6 +628,30 @@ public:
     }
 
 private:
+    // Fixed capacity, at most two solves per pass: no heap allocation in a solve.
+    void recordSolve(unsigned pass, Scalar margin_rate, bool restarted,
+        const std::array<bool, MaxConstraints>& acceleration_cut,
+        const std::array<bool, MaxConstraints>& capture_cut) {
+        if(!diagnostics_enabled_) return;
+        assert(diagnostic_count_ < MaxDiagnosticAttempts);
+        auto& attempt = diagnostic_attempts_[diagnostic_count_++];
+        attempt.pass = pass;
+        attempt.margin_rate = margin_rate;
+        attempt.restarted = restarted;
+        attempt.qp = solver_.GetDiagnostics();
+        attempt.input_box_repaired = false;
+        attempt.evaluated_jerk = attempt.qp.solution;
+        attempt.acceleration_cut = acceleration_cut;
+        attempt.capture_cut = capture_cut;
+        attempt.endpoint_checked.fill(false);
+        for(unsigned i = 0; i < number_of_constraints_; ++i)
+            attempt.active[i] = status_[i].active_;
+    }
+    bool diagnostics_enabled_ = false;
+    unsigned diagnostic_count_ = 0;
+    const char* diagnostic_failure_reason_ = "none";
+    std::array<SolveAttempt, MaxDiagnosticAttempts> diagnostic_attempts_;
+
     struct ConstraintData{
         TimeVaryingConstraintUpdater updater_;
         Scalar max_acceleration_;
@@ -522,6 +661,9 @@ private:
 
     Scalar dt_;
     Scalar capture_margin_rate_ = 0;
+    Scalar acceleration_margin_rate_ = 0;
+    VirtualVector virtual_jerk_limits_ = VirtualVector::Constant(OSQP_INFTY);
+    VirtualVector virtual_acceleration_limits_ = VirtualVector::Constant(OSQP_INFTY);
     DynamicsBase<VirtualDimension, Scalar>* model_ptr_;
 
     VirtualVector old_position_;

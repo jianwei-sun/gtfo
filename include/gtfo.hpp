@@ -42,3 +42,6 @@
 
 #include "../Constraints/ManifoldConstraints.hpp"
 #include "../Constraints/CARG.hpp"
+
+#include "../Constraints/ElasticCapture.hpp"
+#include "../Constraints/CircularTunnelConstraint.hpp"
