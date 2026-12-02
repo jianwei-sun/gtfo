@@ -21,6 +21,7 @@
 #include "../Core/Utils/ClosestVector.hpp"
 #include "../Core/Utils/CaptureDistance.hpp"
 #include "CaptureConstraint.hpp"
+#include "SoftDerivativeProjection.hpp"
 
 namespace gtfo{
 namespace constraints{
@@ -74,7 +75,23 @@ public:
     enum class UpdateStatus { NotRun, Success, NoModel, SolverFailure };
 
     UpdateStatus GetUpdateStatus() const{ return update_status_; }
-    c_int GetSolveStatus() const{ return solver_.GetSolveStatus(); }
+    c_int GetSolveStatus() const {
+        return soft_derivatives_ ? soft_solver_.GetSolveStatus() : solver_.GetSolveStatus();
+    }
+    // Default remains the historical hard-derivative behavior for library users.
+    void SetSoftDerivativeLimits(bool enabled, Scalar acceleration_weight=1, Scalar jerk_weight=1) {
+        soft_solver_.SetWeights(acceleration_weight,jerk_weight);
+        soft_derivatives_=enabled;
+    }
+    struct DerivativeSlack {
+        Scalar predicted_acceleration=0, predicted_jerk=0;
+        Scalar endpoint_acceleration=0, endpoint_jerk=0;
+    };
+    // Last evaluated local prediction and actual endpoint excess, in physical
+    // clearance units. Endpoint excess is diagnostic, not a rejection in soft mode.
+    const DerivativeSlack& GetDerivativeSlack(unsigned i) const {
+        assert(i<number_of_constraints_); return derivative_slack_[i];
+    }
     // Optional exponential barrier: dot(g) >= -rate*g.
     // Zero retains the original nondecreasing-margin policy.
     void SetCaptureMarginRate(Scalar rate){
@@ -82,7 +99,9 @@ public:
         capture_margin_rate_ = rate;
     }
     bool SetSolverTolerances(const Scalar& absolute, const Scalar& relative, c_int max_iterations){
-        return solver_.SetSolverTolerances(absolute, relative, max_iterations);
+        const bool hard_ok=solver_.SetSolverTolerances(absolute, relative, max_iterations);
+        const bool soft_ok=soft_solver_.SetSolverTolerances(absolute, relative, max_iterations);
+        return hard_ok && soft_ok;
     }
 
     using Constraint = CaptureConstraint<VirtualDimension, Scalar>;
@@ -281,6 +300,7 @@ public:
         Scalar margin_rate = capture_margin_rate_;
         // Reserve bounded retries for nonlinear endpoint acceleration correction.
         for(unsigned pass = 0; pass <= number_of_constraints_ + 12; ++pass){
+            soft_solver_.ClearTargets();
             ConstraintMatrix constraint_matrix = ConstraintMatrix::Zero();
             ConstraintVector lower_bound =
                 ConstraintVector::Constant(-OSQP_INFTY);
@@ -336,14 +356,16 @@ public:
                     || status.capture_margin_ <= constraints_[i].activation_tolerance_
                     || status.predicted_capture_margin_ <= constraints_[i].activation_tolerance_;
 
-                const Scalar acceleration_rate = GetEffectiveAccelerationMarginRate();
+                const Scalar acceleration_rate = soft_derivatives_ ? Scalar(0) : GetEffectiveAccelerationMarginRate();
                 if(!status.active_ && acceleration_rate == Scalar(0)){
                     continue;
                 }
 
+                if(soft_derivatives_)
+                    soft_solver_.SetTarget(i,old_constraint,constraints_[i].max_acceleration_,constraints_[i].max_jerk_);
                 const unsigned row = 5 * i;
 
-                if(acceleration_cut[i]){
+                if(!soft_derivatives_ && acceleration_cut[i]){
                     constraint_matrix.row(row + 2) = acceleration_gradient[i].transpose();
                     lower_bound(row + 2) = -constraints_[i].max_acceleration_ - acceleration_offset[i];
                     upper_bound(row + 2) = constraints_[i].max_acceleration_ - acceleration_offset[i];
@@ -353,14 +375,16 @@ public:
                     lower_bound(row + 4) = -capture_offset[i];
                 }
 
-                // Capture, derivative limits and the optional acceleration
-                // barrier all bound the same normal jerk
+                // Capture always bounds the normal jerk. In hard mode the
+                // derivative intervals are intersected here too; soft mode
+                // places them in separate augmented rows with independent slack.
+                // The common normal jerk is
                 // j_i = gamma_i * u + beta_i. Intersect their scalar intervals
                 // before handing them to OSQP. Separate antiparallel rows become
                 // numerically troublesome when capture requires exactly -j_bar.
                 Scalar jerk_lower = -OSQP_INFTY;
                 Scalar jerk_upper = OSQP_INFTY;
-                if(status.active_){
+                if(status.active_ && !soft_derivatives_){
                     jerk_lower = std::max(-constraints_[i].max_jerk_,
                         (-constraints_[i].max_acceleration_ - old_constraint.acceleration_) / dt_);
                     jerk_upper = std::min(constraints_[i].max_jerk_,
@@ -454,30 +478,39 @@ public:
                 }
             }
 
-            solver_.UpdateConstraintMatrix(constraint_matrix);
-            solver_.UpdateConstraintBounds(lower_bound, upper_bound);
+            VirtualVector candidate_jerk;
+            bool solve_succeeded=false;
+            if(soft_derivatives_) {
+                candidate_jerk=soft_solver_.Solve(constraint_matrix,lower_bound,upper_bound,
+                    input_lower,input_upper,(nominal_acceleration-old_acceleration_)/dt_,dt_);
+                solve_succeeded=soft_solver_.LastSolveSucceeded();
+            } else {
+                solver_.UpdateConstraintMatrix(constraint_matrix);
+                solver_.UpdateConstraintBounds(lower_bound, upper_bound);
 
-            // Equivalent unconstrained solution of the acceleration-tracking objective.
-            VirtualVector candidate_jerk = solver_.SolveForVector(
-                (nominal_acceleration - old_acceleration_) / dt_);
-            recordSolve(pass, margin_rate, false, acceleration_cut, capture_cut);
-            if(!solver_.LastSolveSucceeded() &&
-               (solver_.GetSolveStatus() == OSQP_MAX_ITER_REACHED ||
-                solver_.GetSolveStatus() == OSQP_SOLVED_INACCURATE)){
-                // Rebuild scaling from the current matrix and discard stale
-                // dual iterates once. The QP, tolerances and limits are identical.
-                // ClosestVector's copy constructor performs a fresh OSQP setup.
-                auto restarted = solver_;
-                swap(solver_, restarted);
+                // Equivalent unconstrained solution of the acceleration-tracking objective.
                 candidate_jerk = solver_.SolveForVector(
                     (nominal_acceleration - old_acceleration_) / dt_);
-                recordSolve(pass, margin_rate, true, acceleration_cut, capture_cut);
+                recordSolve(pass, margin_rate, false, acceleration_cut, capture_cut);
+                if(!solver_.LastSolveSucceeded() &&
+                   (solver_.GetSolveStatus() == OSQP_MAX_ITER_REACHED ||
+                    solver_.GetSolveStatus() == OSQP_SOLVED_INACCURATE)){
+                    // Rebuild scaling from the current matrix and discard stale
+                    // dual iterates once. The QP, tolerances and limits are identical.
+                    // ClosestVector's copy constructor performs a fresh OSQP setup.
+                    auto restarted = solver_;
+                    swap(solver_, restarted);
+                    candidate_jerk = solver_.SolveForVector(
+                        (nominal_acceleration - old_acceleration_) / dt_);
+                    recordSolve(pass, margin_rate, true, acceleration_cut, capture_cut);
+                }
+                solve_succeeded=solver_.LastSolveSucceeded();
             }
-            if(!solver_.LastSolveSucceeded()){
+            if(!solve_succeeded){
                 // A fixed exponential decay rate can make opposite faces
                 // incompatible inside the safe set. Allow faster use of the
                 // available margin, at most its one-step Euler budget. Actual
-                // acceleration, jerk and endpoint admissibility remain hard.
+                // joint input bounds and endpoint capture remain hard.
                 if(margin_rate > 0 && margin_rate < Scalar(1)/dt_){
                     margin_rate = std::min(Scalar(2)*margin_rate, Scalar(1)/dt_);
                     acceleration_cut.fill(false);
@@ -546,7 +579,18 @@ public:
                     attempt.endpoint_acceleration[i] = governed_constraint.acceleration_;
                     attempt.endpoint_margin[i] = governed_margin;
                 }
-                const bool bad_acceleration = std::abs(governed_constraint.acceleration_) > constraints_[i].max_acceleration_ + Scalar(1e-8);
+                const bool bad_acceleration = !soft_derivatives_ &&
+                    std::abs(governed_constraint.acceleration_) > constraints_[i].max_acceleration_ + Scalar(1e-8);
+                if(soft_derivatives_) {
+                    Constraint previous_constraint;
+                    constraints_[i].updater_(previous_constraint,old_position_,old_velocity_,old_acceleration_,old_time);
+                    const Scalar eta=previous_constraint.gamma_.dot(candidate_jerk)+previous_constraint.beta_;
+                    auto& slack=derivative_slack_[i];
+                    slack.predicted_acceleration=std::max(Scalar(0),std::abs(previous_constraint.acceleration_+dt_*eta)-constraints_[i].max_acceleration_);
+                    slack.predicted_jerk=std::max(Scalar(0),std::abs(eta)-constraints_[i].max_jerk_);
+                    slack.endpoint_acceleration=std::max(Scalar(0),std::abs(governed_constraint.acceleration_)-constraints_[i].max_acceleration_);
+                    slack.endpoint_jerk=std::max(Scalar(0),std::abs(governed_constraint.gamma_.dot(candidate_jerk)+governed_constraint.beta_)-constraints_[i].max_jerk_);
+                }
                 const bool bad_capture = governed_margin < Scalar(-1e-9);
                 // The old-state jerk row predicts acceleration only to first
                 // order. Re-linearize the actual integrated endpoint if changing
@@ -676,6 +720,9 @@ private:
     unsigned number_of_constraints_;
     UpdateStatus update_status_ = UpdateStatus::NotRun;
 
+    bool soft_derivatives_=false;
+    std::array<DerivativeSlack,MaxConstraints> derivative_slack_{};
+    SoftDerivativeProjection<VirtualDimension,MaxConstraints,NumSolverConstraints,Scalar> soft_solver_;
     ClosestVector<VirtualDimension, NumSolverConstraints, Scalar> solver_;
 };
 
