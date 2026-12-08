@@ -46,7 +46,9 @@ find_package(Eigen3 3.4 REQUIRED NO_MODULE)
 find_package(mujoco 2.3.1)
 
 # osqp 0.6.2
-find_package(osqp REQUIRED)
+if(NOT TARGET osqp::osqpstatic)
+    find_package(osqp REQUIRED)
+endif()
 
 #----------------------------------------------------------------------------------------------------
 # gtfo library

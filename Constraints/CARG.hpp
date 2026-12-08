@@ -280,8 +280,6 @@ public:
                 diagnostic_failure_reason_ = "joint_acceleration_jerk_conflict";
                 return false;
             }
-            // These bounds persist across every geometric correction/retry.
-            solver_.SetDimensionBounds(j, lower, upper);
             input_lower[j] = lower;
             input_upper[j] = upper;
         }
@@ -297,6 +295,26 @@ public:
         std::array<bool, MaxConstraints> capture_cut{};
         std::array<VirtualVector, MaxConstraints> capture_gradient;
         std::array<Scalar, MaxConstraints> capture_offset{};
+        // The previous and nominal states are fixed across all QP retries.
+        // Evaluate their geometry and capture terms once per control step.
+        const Scalar old_time = current_time - dt_;
+        std::array<Constraint, MaxConstraints> previous_constraints;
+        std::array<CaptureDistanceResult<Scalar>, MaxConstraints> previous_captures;
+        for(unsigned i = 0; i < number_of_constraints_; ++i){
+            const auto& data = constraints_[i];
+            auto& previous = previous_constraints[i];
+            Constraint nominal;
+            data.updater_(previous, old_position_, old_velocity_, old_acceleration_, old_time);
+            data.updater_(nominal, nominal_position, nominal_velocity, nominal_acceleration, current_time);
+            const auto capture = ComputeCaptureDistance(previous.velocity_, previous.acceleration_,
+                data.max_acceleration_, data.max_jerk_);
+            const auto predicted = ComputeCaptureDistance(nominal.velocity_, nominal.acceleration_,
+                data.max_acceleration_, data.max_jerk_);
+            previous_captures[i] = capture;
+            status_[i].capture_distance_ = capture.distance_;
+            status_[i].capture_margin_ = previous.clearance_ - capture.distance_;
+            status_[i].predicted_capture_margin_ = nominal.clearance_ - predicted.distance_;
+        }
         Scalar margin_rate = capture_margin_rate_;
         // Reserve bounded retries for nonlinear endpoint acceleration correction.
         for(unsigned pass = 0; pass <= number_of_constraints_ + 12; ++pass){
@@ -307,49 +325,10 @@ public:
             ConstraintVector upper_bound =
                 ConstraintVector::Constant(OSQP_INFTY);
 
-            const Scalar old_time = current_time - dt_;
-
             for(unsigned i = 0; i < number_of_constraints_; ++i){
-                Constraint old_constraint;
-                Constraint nominal_constraint;
-
-                // Previous accepted governed state at k-1 and its geometry.
-                constraints_[i].updater_(
-                    old_constraint,
-                    old_position_,
-                    old_velocity_,
-                    old_acceleration_,
-                    old_time);
-
-                // Current unconstrained candidate at k and its geometry.
-                constraints_[i].updater_(
-                    nominal_constraint,
-                    nominal_position,
-                    nominal_velocity,
-                    nominal_acceleration,
-                    current_time);
-
-                const auto capture =
-                    ComputeCaptureDistance(
-                        old_constraint.velocity_,
-                        old_constraint.acceleration_,
-                        constraints_[i].max_acceleration_,
-                        constraints_[i].max_jerk_);
-
-                const auto predicted_capture =
-                    ComputeCaptureDistance(
-                        nominal_constraint.velocity_,
-                        nominal_constraint.acceleration_,
-                        constraints_[i].max_acceleration_,
-                        constraints_[i].max_jerk_);
-
+                const auto& old_constraint = previous_constraints[i];
+                const auto& capture = previous_captures[i];
                 ConstraintStatus& status = status_[i];
-
-                status.capture_distance_ = capture.distance_;
-                status.capture_margin_ =
-                    old_constraint.clearance_ - capture.distance_;
-                status.predicted_capture_margin_ =
-                    nominal_constraint.clearance_ - predicted_capture.distance_;
 
                 status.active_ =
                     additionally_active[i]
@@ -486,7 +465,7 @@ public:
                 solve_succeeded=soft_solver_.LastSolveSucceeded();
             } else {
                 solver_.UpdateConstraintMatrix(constraint_matrix);
-                solver_.UpdateConstraintBounds(lower_bound, upper_bound);
+                solver_.UpdateConstraintBounds(lower_bound, upper_bound, input_lower, input_upper);
 
                 // Equivalent unconstrained solution of the acceleration-tracking objective.
                 candidate_jerk = solver_.SolveForVector(
@@ -582,8 +561,7 @@ public:
                 const bool bad_acceleration = !soft_derivatives_ &&
                     std::abs(governed_constraint.acceleration_) > constraints_[i].max_acceleration_ + Scalar(1e-8);
                 if(soft_derivatives_) {
-                    Constraint previous_constraint;
-                    constraints_[i].updater_(previous_constraint,old_position_,old_velocity_,old_acceleration_,old_time);
+                    const auto& previous_constraint = previous_constraints[i];
                     const Scalar eta=previous_constraint.gamma_.dot(candidate_jerk)+previous_constraint.beta_;
                     auto& slack=derivative_slack_[i];
                     slack.predicted_acceleration=std::max(Scalar(0),std::abs(previous_constraint.acceleration_+dt_*eta)-constraints_[i].max_acceleration_);
