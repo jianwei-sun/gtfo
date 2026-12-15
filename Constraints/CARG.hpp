@@ -22,6 +22,7 @@
 #include "../Core/Utils/CaptureDistance.hpp"
 #include "CaptureConstraint.hpp"
 #include "SoftDerivativeProjection.hpp"
+#include "SoftCaptureProjection.hpp"
 
 namespace gtfo{
 namespace constraints{
@@ -76,13 +77,35 @@ public:
 
     UpdateStatus GetUpdateStatus() const{ return update_status_; }
     c_int GetSolveStatus() const {
+        if(soft_capture_)return static_cast<c_int>(soft_capture_solver_.GetSolveStatus());
         return soft_derivatives_ ? soft_solver_.GetSolveStatus() : solver_.GetSolveStatus();
     }
+    const char* GetSolverBackend() const {return soft_capture_?"soft_capture_box":"osqp";}
     // Default remains the historical hard-derivative behavior for library users.
     void SetSoftDerivativeLimits(bool enabled, Scalar acceleration_weight=1, Scalar jerk_weight=1) {
         soft_solver_.SetWeights(acceleration_weight,jerk_weight);
+        soft_capture_solver_.SetDerivativeWeights(acceleration_weight,jerk_weight);
         soft_derivatives_=enabled;
     }
+    // Explicit opt-in; the historical hard-capture path remains the default.
+    // Requires soft derivative targets and a positive capture margin rate.
+    void SetSoftCaptureLimits(bool enabled,Scalar capture_weight=1000,
+                              Scalar recovery_weight=1,Scalar recovery_rate=10) {
+        soft_capture_solver_.SetCaptureWeights(capture_weight,recovery_weight,recovery_rate);
+        soft_capture_=enabled;clearance_recovery_rate_=recovery_rate;
+    }
+    bool SoftCaptureEnabled() const {return soft_capture_;}
+    void SetCaptureClearanceScale(unsigned i,Scalar scale) {
+        if(i>=MaxConstraints||!(scale>0)||!std::isfinite(scale))
+            throw std::invalid_argument("Invalid capture clearance scale");
+        capture_clearance_scale_[i]=scale;
+    }
+    struct CaptureSlack {Scalar margin_rate=0,clearance_recovery=0,endpoint_margin=0;};
+    const CaptureSlack& GetCaptureSlack(unsigned i) const {
+        assert(i<number_of_constraints_);return capture_slack_[i];
+    }
+    Scalar GetSoftCaptureProjectedGradient() const {return soft_capture_solver_.GetProjectedGradient();}
+    unsigned GetSoftCaptureIterations() const {return soft_capture_solver_.GetIterations();}
     struct DerivativeSlack {
         Scalar predicted_acceleration=0, predicted_jerk=0;
         Scalar endpoint_acceleration=0, endpoint_jerk=0;
@@ -147,6 +170,7 @@ public:
             number_of_constraints_(0)
     {
         assert(dt_ > 0);
+        capture_clearance_scale_.fill(Scalar(1));
     }
 
     void SetVirtualDynamics(
@@ -284,6 +308,16 @@ public:
             solver_.SetDimensionBounds(j, lower, upper);
             input_lower[j] = lower;
             input_upper[j] = upper;
+        }
+
+        if(soft_capture_) {
+            if(!soft_derivatives_||!(capture_margin_rate_>0)) {
+                update_status_=UpdateStatus::SolverFailure;
+                diagnostic_failure_reason_="invalid_soft_capture_configuration";
+                return false;
+            }
+            return trySoftCapture(current_time,nominal_position,nominal_velocity,
+                                  nominal_acceleration,input_lower,input_upper);
         }
 
         // A projection for one boundary can endanger another boundary that
@@ -672,6 +706,101 @@ public:
     }
 
 private:
+    // All geometry conditions are penalties in this path. Only the joint input
+    // box (and the model's existing state bounds) can reject a finite endpoint.
+    bool trySoftCapture(Scalar current_time,const VirtualVector& nominal_position,
+        const VirtualVector& nominal_velocity,const VirtualVector& nominal_acceleration,
+        const VirtualVector& input_lower,const VirtualVector& input_upper) {
+        auto fail=[&](const char* reason) {
+            update_status_=UpdateStatus::SolverFailure;diagnostic_failure_reason_=reason;return false;
+        };
+        auto finite=[](const Constraint& c) {
+            return std::isfinite(c.clearance_)&&std::isfinite(c.velocity_)&&
+                std::isfinite(c.acceleration_)&&std::isfinite(c.beta_)&&c.gamma_.allFinite();
+        };
+        if(!old_position_.allFinite()||!old_velocity_.allFinite()||!old_acceleration_.allFinite()||
+           !nominal_position.allFinite()||!nominal_velocity.allFinite()||!nominal_acceleration.allFinite())
+            return fail("soft_capture_nonfinite_state");
+        std::array<Constraint,MaxConstraints> previous;
+        std::array<gtfo::CaptureDistanceResult<Scalar>,MaxConstraints> captures;
+        std::array<bool,MaxConstraints> active{};
+        for(unsigned i=0;i<number_of_constraints_;++i) {
+            Constraint nominal;
+            constraints_[i].updater_(previous[i],old_position_,old_velocity_,old_acceleration_,current_time-dt_);
+            constraints_[i].updater_(nominal,nominal_position,nominal_velocity,nominal_acceleration,current_time);
+            if(!finite(previous[i])||!finite(nominal))return fail("soft_capture_nonfinite_geometry");
+            const auto& data=constraints_[i];
+            captures[i]=ComputeCaptureDistance(previous[i].velocity_,previous[i].acceleration_,data.max_acceleration_,data.max_jerk_);
+            const auto nc=ComputeCaptureDistance(nominal.velocity_,nominal.acceleration_,data.max_acceleration_,data.max_jerk_);
+            if(!std::isfinite(captures[i].distance_)||!std::isfinite(captures[i].Dv_)||
+               !std::isfinite(captures[i].Da_)||!std::isfinite(nc.distance_))
+                return fail("soft_capture_nonfinite_capture");
+            auto& status=status_[i];status.capture_distance_=captures[i].distance_;
+            status.capture_margin_=previous[i].clearance_-captures[i].distance_;
+            status.predicted_capture_margin_=nominal.clearance_-nc.distance_;
+            active[i]=status.capture_margin_<=data.activation_tolerance_||
+                status.predicted_capture_margin_<=data.activation_tolerance_;
+        }
+        // A revised candidate can activate another boundary. Each revision adds
+        // an active condition; negative margins never introduce hard cuts.
+        for(unsigned pass=0;pass<=number_of_constraints_;++pass) {
+            soft_capture_solver_.ClearTargets();
+            for(unsigned i=0;i<number_of_constraints_;++i) {
+                status_[i].active_=active[i];
+                if(active[i])soft_capture_solver_.SetTarget(i,previous[i],constraints_[i].max_acceleration_,
+                    constraints_[i].max_jerk_,capture_clearance_scale_[i]);
+            }
+            const VirtualVector u=soft_capture_solver_.Solve(input_lower,input_upper,
+                (nominal_acceleration-old_acceleration_)/dt_,dt_,capture_margin_rate_);
+            if(!soft_capture_solver_.LastSolveSucceeded()||!u.allFinite())
+                return fail("soft_capture_invalid_penalty_problem");
+            const VirtualVector a=old_acceleration_+dt_*u;
+            const VirtualVector v=old_velocity_+dt_*old_acceleration_+Scalar(.5)*dt_*dt_*u;
+            const VirtualVector q=old_position_+dt_*old_velocity_+
+                Scalar(.5)*dt_*dt_*old_acceleration_+(dt_*dt_*dt_/Scalar(6))*u;
+            if(!q.allFinite()||!v.allFinite()||!a.allFinite())return fail("soft_capture_nonfinite_endpoint");
+            if((u.array()<input_lower.array()-Scalar(1e-8)).any()||
+               (u.array()>input_upper.array()+Scalar(1e-8)).any()||
+               (a.cwiseAbs().array()>virtual_acceleration_limits_.array()+Scalar(1e-8)).any())
+                return fail("soft_capture_joint_input_bound");
+            bool added=false;
+            for(unsigned i=0;i<number_of_constraints_;++i) {
+                Constraint endpoint;constraints_[i].updater_(endpoint,q,v,a,current_time);
+                if(!finite(endpoint))return fail("soft_capture_nonfinite_endpoint_geometry");
+                const auto& data=constraints_[i];const auto& c=previous[i];
+                const auto ec=ComputeCaptureDistance(endpoint.velocity_,endpoint.acceleration_,data.max_acceleration_,data.max_jerk_);
+                if(!std::isfinite(ec.distance_))return fail("soft_capture_nonfinite_endpoint_capture");
+                const Scalar margin=endpoint.clearance_-ec.distance_;
+                const Scalar eta=c.gamma_.dot(u)+c.beta_;
+                auto& derivative=derivative_slack_[i];
+                derivative.predicted_acceleration=std::max(Scalar(0),std::abs(c.acceleration_+dt_*eta)-data.max_acceleration_);
+                derivative.predicted_jerk=std::max(Scalar(0),std::abs(eta)-data.max_jerk_);
+                derivative.endpoint_acceleration=std::max(Scalar(0),std::abs(endpoint.acceleration_)-data.max_acceleration_);
+                derivative.endpoint_jerk=std::max(Scalar(0),std::abs(endpoint.gamma_.dot(u)+endpoint.beta_)-data.max_jerk_);
+                auto& capture=capture_slack_[i];
+                capture.margin_rate=std::max(Scalar(0),c.velocity_+
+                    captures[i].DirectionalDerivative(c.acceleration_,eta)-capture_margin_rate_*status_[i].capture_margin_);
+                const Scalar k=clearance_recovery_rate_;
+                capture.clearance_recovery=std::max(Scalar(0),eta-k*k*k*c.clearance_+3*k*k*c.velocity_+3*k*c.acceleration_);
+                capture.endpoint_margin=std::max(Scalar(0),-margin);
+                if(!active[i]&&(margin<=data.activation_tolerance_||std::abs(endpoint.acceleration_)>data.max_acceleration_)) {
+                    active[i]=true;added=true;
+                }
+            }
+            if(added)continue;
+            // Keep position/velocity hard bounds effective; do not commit an
+            // internally clipped state as if it followed constant joint jerk.
+            model_ptr_->SetState(q,v,a);
+            if((model_ptr_->GetPosition()-q).norm()>Scalar(1e-9)||
+               (model_ptr_->GetVelocity()-v).norm()>Scalar(1e-9)||
+               (model_ptr_->GetAcceleration()-a).norm()>Scalar(1e-9))
+                return fail("model_state_bound_clipping");
+            jerk_=u;old_position_=q;old_velocity_=v;old_acceleration_=a;
+            update_status_=UpdateStatus::Success;return true;
+        }
+        return fail("soft_capture_activation_budget");
+    }
+
     // Fixed capacity, at most two solves per pass: no heap allocation in a solve.
     void recordSolve(unsigned pass, Scalar margin_rate, bool restarted,
         const std::array<bool, MaxConstraints>& acceleration_cut,
@@ -721,6 +850,11 @@ private:
     UpdateStatus update_status_ = UpdateStatus::NotRun;
 
     bool soft_derivatives_=false;
+    bool soft_capture_=false;
+    Scalar clearance_recovery_rate_=10;
+    std::array<Scalar,MaxConstraints> capture_clearance_scale_{};
+    std::array<CaptureSlack,MaxConstraints> capture_slack_{};
+    SoftCaptureProjection<VirtualDimension,MaxConstraints,Scalar> soft_capture_solver_;
     std::array<DerivativeSlack,MaxConstraints> derivative_slack_{};
     SoftDerivativeProjection<VirtualDimension,MaxConstraints,NumSolverConstraints,Scalar> soft_solver_;
     ClosestVector<VirtualDimension, NumSolverConstraints, Scalar> solver_;
