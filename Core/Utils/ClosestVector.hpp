@@ -218,6 +218,16 @@ public:
         Eigen::Matrix<c_float, NumConstraints + Dimension, 1>::Map(data_->u) = upper_bound_;
     }
 
+    // Submit the final row and coordinate bounds together. OSQP can update
+    // the factorization if a row changes between free, inequality and equality.
+    void UpdateConstraintBounds(const ConstraintVector& lower_bound,
+        const ConstraintVector& upper_bound, const VectorN& dimension_lower,
+        const VectorN& dimension_upper){
+        lower_bound_.template tail<Dimension>() = dimension_lower;
+        upper_bound_.template tail<Dimension>() = dimension_upper;
+        UpdateConstraintBounds(lower_bound, upper_bound);
+    }
+
     void SetDimensionBounds(
         const size_t& dimension,
         const Scalar& lower_bound,
